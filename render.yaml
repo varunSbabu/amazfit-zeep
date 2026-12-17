@@ -1,0 +1,19 @@
+# Render Blueprint. See docs/remote.md.
+services:
+  - type: web
+    name: zepp-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    autoDeployTrigger: "off"
+    envVars:
+      - key: ZEPP_EMAIL
+        sync: false
+      - key: ZEPP_PASSWORD
+        sync: false
+      - key: ZEPP_TIMEZONE # such as Asia/Kolkata
+        sync: false
+      - key: ZEPP_ACCESS_PASSWORD
+        generateValue: true
+      - key: ZEPP_SECRET_KEY
+        generateValue: true

@@ -40,6 +40,7 @@ Changelog = "https://github.com/DhavalBhimani44/zepp-mcp/blob/main/CHANGELOG.md"
 
 [project.scripts]
 zepp-mcp = "zepp_mcp.server:main"
+zepp-mcp-remote = "zepp_mcp.remote:main"
 
 [build-system]
 requires = ["hatchling"]

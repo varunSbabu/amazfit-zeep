@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
 
 from . import analysis, body, decode, events, metrics, sports, workouts
 from . import client as api
@@ -53,6 +54,10 @@ server = MCPServer(
         "Body Charge."
     ),
 )
+
+# Every tool is a GET. Clients that see this skip the confirmation prompt
+# they show before anything that might write.
+_READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 
 _client: api.ZeppClient | None = None
 
@@ -176,6 +181,7 @@ def _collected_status(collected: api.Collected) -> dict[str, Any]:
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Daily steps, distance, active calories, activity periods "
                 "and sleep for any date range, optionally with hourly steps. "
                 "Sleep is broken into light/deep/REM/awake minutes."
@@ -227,6 +233,7 @@ def zepp_daily_summary(
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Per-minute heart rate for a single day, with a summary. "
                 "Minutes with no reading are returned as null."
 )
@@ -334,6 +341,7 @@ def _enrich_nights(client: api.ZeppClient, nights: list[dict[str, Any]],
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Sleep for one night or a range of nights: light/deep/REM/"
                 "awake minutes, sleep score, latency, time in bed, "
                 "efficiency, resting HR, naps -- plus, by default, that "
@@ -435,6 +443,7 @@ def _workouts(client: api.ZeppClient, start: str, end: str,
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="List workouts across all sports, newest first, with "
                 "sport-specific metrics (SWOLF and stroke counts for swims, "
                 "pace, cadence and running dynamics for runs, sets and reps "
@@ -488,6 +497,7 @@ def zepp_list_workouts(
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Full detail for one workout: laps (per length for swims, "
                 "per set for strength), km splits, pauses, time-series "
                 "streams (heart rate, speed, cadence, stride) and GPS. Get "
@@ -520,6 +530,7 @@ def zepp_workout_detail(
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Body composition scale readings: weight, height, BMI, and "
                 "-- when synced from a real bio-impedance scale rather than "
                 "a manual entry -- body fat %, body water %, muscle, bone "
@@ -636,6 +647,7 @@ def _watch_statistic(client: api.ZeppClient, name: str, start: str,
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Lactate threshold heart rate and pace, with how they have "
                 "changed over time, plus the current VO2 max estimate. "
                 "LTHR anchors every training zone, so it matters more than "
@@ -907,6 +919,7 @@ def _health_metric(client: api.ZeppClient, metric: str, start: str, end: str,
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Daily health metrics over a date range, with a summary and "
                 "a trend line: readiness (and its HRV / resting-HR / skin-"
                 "temperature / breathing sub-scores), hrv (overnight and "
@@ -952,6 +965,7 @@ def zepp_health_metrics(
 # --------------------------------------------------------------------------
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Training volume and analytics across workouts: totals by "
                 "week / month / year / sport (distance, moving time, "
                 "calories, exercise load, time-weighted HR, aggregate pace), "
@@ -1016,6 +1030,7 @@ def zepp_workout_stats(
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="One-call overview of a period (default the last 30 days): "
                 "activity (steps, distance, goal days), sleep averages, "
                 "workouts by sport with volume and load, readiness and "
@@ -1117,6 +1132,7 @@ def zepp_period_summary(
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="The account holder's body profile used by Zepp's "
                 "calculations (height, weight, age from birth month, gender "
                 "code, wear hand) and paired devices (model, firmware, data-"
@@ -1152,6 +1168,7 @@ def zepp_profile(include_devices: bool = True) -> dict[str, Any]:
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Explain what this server knows: which sport codes are "
                 "identified, which stream units are verified, and where the "
                 "decoding is still uncertain."
@@ -1244,6 +1261,7 @@ def zepp_describe_schema() -> dict[str, Any]:
 
 
 @server.tool(
+    annotations=_READ_ONLY,
     description="Send an arbitrary GET to the Zepp API. Use this to reach "
                 "endpoints this server does not model yet."
 )
@@ -1261,7 +1279,7 @@ def zepp_raw_request(
         return _fail(exc)
 
 
-@server.tool(description="Check the stored Zepp credential and connection.")
+@server.tool(annotations=_READ_ONLY, description="Check the stored Zepp credential and connection.")
 def zepp_auth_status() -> dict[str, Any]:
     try:
         credential = _get_client().credential()

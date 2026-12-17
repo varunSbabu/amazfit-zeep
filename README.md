@@ -193,6 +193,12 @@ Restart the Antigravity session afterwards — MCP servers are loaded at startup
 > server never retries a failed login, and you shouldn't either. If
 > authentication fails, check your credentials carefully before trying again.
 
+### From your phone
+
+The Claude and ChatGPT phone apps cannot start a local program. To use them, you
+can host the server yourself behind a login: see [docs/remote.md](docs/remote.md).
+Everything below about running only on your machine describes the local setup.
+
 ## Developer Setup
 
 If you want to contribute, run tests, or modify the code locally. Requires [uv](https://docs.astral.sh/uv/) and Python 3.11+.

@@ -190,6 +190,11 @@ def _cache_ttl(params: dict[str, Any], status: str = "ok") -> float:
     return _CACHE_TTL_PAST
 
 
+# After a failed login, how long to refuse another attempt. An assistant will
+# happily call five tools in a row, and each used to spend an attempt.
+_LOGIN_COOLDOWN = 900
+
+
 class ZeppClient:
     def __init__(self, email: str, password: str, country: str = "US",
                  http: httpx.Client | None = None,
@@ -200,6 +205,8 @@ class ZeppClient:
         self._country = country
         self._client = http or httpx.Client(timeout=30)
         self._credential: Credential | None = None
+        self._login_lock = threading.RLock()
+        self._login_failure: tuple[float, LoginError] | None = None
         # Conservative pacing between outbound requests. Zepp's limits are
         # undocumented; one call per fetch page is the norm, and a multi-year
         # query walks many pages, so the gap is enforced here once rather
@@ -222,15 +229,32 @@ class ZeppClient:
     def credential(self) -> Credential:
         if self._credential and not self._credential.expired:
             return self._credential
-        cached = load_cached()
-        if cached:
-            self._credential = cached
-            return cached
-        self._credential = login(
-            self._client, self._email, self._password, self._country
-        )
-        save_cached(self._credential)
-        return self._credential
+        # Tools run on separate threads. Without the lock, several starting
+        # at once would each log in.
+        with self._login_lock:
+            if self._credential and not self._credential.expired:
+                return self._credential
+            cached = load_cached()
+            if cached:
+                self._credential = cached
+                return cached
+            if self._login_failure:
+                failed_at, error = self._login_failure
+                if time.monotonic() < failed_at + _LOGIN_COOLDOWN:
+                    raise LoginError(
+                        f"{error} (Not retried: failed logins count toward "
+                        "Zepp's 10-attempt lockout. Correct the credentials "
+                        "and restart the server, or wait 15 minutes.)")
+            try:
+                self._credential = login(
+                    self._client, self._email, self._password, self._country
+                )
+            except LoginError as exc:
+                self._login_failure = (time.monotonic(), exc)
+                raise
+            self._login_failure = None
+            save_cached(self._credential)
+            return self._credential
 
     def _reauthenticate(self) -> Credential:
         clear_cached()

@@ -209,8 +209,12 @@ def device_id() -> str:
     Not a secret, just an opaque identifier -- kept stable across logins so
     a re-login (e.g. after the cached token expires or a 401) doesn't look
     like a new device registering under the account. See the module
-    docstring for why that matters.
+    docstring for why that matters. ZEPP_DEVICE_ID overrides it on hosts
+    whose disk does not survive a restart.
     """
+    override = os.environ.get("ZEPP_DEVICE_ID")
+    if override:
+        return override
     if not cache_enabled():
         return str(uuid.uuid4())
     path = device_id_path()
