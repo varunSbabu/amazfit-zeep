@@ -25,6 +25,7 @@ from typing import Any
 
 import httpx
 
+from . import context
 from .auth import Credential, LoginError, clear_cached, load_cached, login, save_cached
 
 
@@ -185,7 +186,7 @@ def _cache_ttl(params: dict[str, Any], status: str = "ok") -> float:
     if status != "ok":
         return _CACHE_TTL_CURRENT
     end = _range_end(params)
-    if end is None or end >= dt.date.today() - dt.timedelta(days=_LATE_SYNC_DAYS):
+    if end is None or end >= context.today() - dt.timedelta(days=_LATE_SYNC_DAYS):
         return _CACHE_TTL_CURRENT
     return _CACHE_TTL_PAST
 
@@ -804,7 +805,7 @@ def load_dotenv(path: str | os.PathLike[str]) -> None:
 
 
 def default_range(days: int = 7) -> tuple[str, str]:
-    today = dt.date.today()
+    today = context.today()
     return (today - dt.timedelta(days=days)).isoformat(), today.isoformat()
 
 

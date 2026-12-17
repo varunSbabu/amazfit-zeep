@@ -196,7 +196,8 @@ Restart the Antigravity session afterwards — MCP servers are loaded at startup
 ### From your phone
 
 The Claude and ChatGPT phone apps cannot start a local program. To use them, you
-can host the server yourself behind a login: see [docs/remote.md](docs/remote.md).
+can host the server, and each person connects their own Zepp account: see
+[docs/remote.md](docs/remote.md).
 Everything below about running only on your machine describes the local setup.
 
 ## Developer Setup

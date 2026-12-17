@@ -1,38 +1,43 @@
 """Serve the tools over HTTPS for clients that cannot spawn a local process
-(the Claude and ChatGPT web and phone apps), behind a single-user OAuth login.
+(the Claude and ChatGPT web and phone apps). Each person signs in with their
+own Zepp account and reaches only that account.
 
-Health data sits behind this endpoint, so it refuses to start without an
-access password and a signing key, and it only ever redirects a login back to
-known Claude and ChatGPT callback URLs.
+There is no user table. Signing in to Zepp yields an API token that lasts
+about 30 days; it is encrypted into the OAuth tokens handed to the person's
+own assistant, and decrypted for the length of each request. The password is
+used once and dropped. So the server has nothing to leak from disk, and a
+restart (frequent on small hosts) signs nobody out.
 
-Everything except the short-lived login code is a signed, self-contained
-value rather than a stored record. Small hosts have disposable disks and
-restart often; a stored session table would sign the user out every time.
-The cost is that one session cannot be revoked alone: changing
-ZEPP_SECRET_KEY or ZEPP_ACCESS_PASSWORD signs every client out at once.
+The cost is that one connection cannot be revoked alone. Changing
+ZEPP_SECRET_KEY ends all of them.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
-import html
 import json
+import logging
 import os
 import secrets
+import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import anyio.to_thread
+import httpx
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
     AuthorizeError,
     OAuthAuthorizationServerProvider,
+    ProviderTokenVerifier,
     RefreshToken,
     RegistrationError,
     TokenError,
@@ -42,23 +47,27 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response
+
+from . import auth, context, events, login_page
+from .auth import Credential, LoginError
+from .client import ZeppClient
+from .vault import Throttle, Vault, b64
+
+log = logging.getLogger("zepp_mcp.remote")
 
 SCOPE = "zepp:read"
-SUBJECT = "owner"
 
 ACCESS_TTL = 3600
-REFRESH_TTL = 90 * 86400
-LOGIN_TTL = 600
+LOGIN_TTL = 900
 CODE_TTL = 120
-
-MIN_PASSWORD = 16
 MIN_SECRET = 32
 
-# Failed passwords allowed per window, across all callers. Per-IP counting
-# would trust a proxy header the caller can set.
-MAX_FAILURES = 10
-FAILURE_WINDOW = 900
+# People whose clients (and in-memory response caches) are kept warm.
+MAX_WARM_CLIENTS = 32
+
+RECONNECT = ("The Zepp sign-in for this connection has ended. Disconnect and "
+             "reconnect the Zepp connector to sign in again.")
 
 # (host, path, whether the path is a prefix)
 _CALLBACKS = (
@@ -91,56 +100,100 @@ def callback_allowed(uri: str) -> bool:
         for host, path, prefix in _CALLBACKS)
 
 
-def _b64(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+def canonical_zone(name: str) -> str | None:
+    """A usable IANA name, or None. Browsers still report legacy aliases."""
+    name = name.strip()
+    name = events._LEGACY_ZONES.get(name, name)
+    try:
+        return ZoneInfo(name).key if name else None
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
 
 
-def _unb64(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+class HostedClient(ZeppClient):
+    """A client for one signed-in person. It holds no password, so when Zepp
+    ends the sign-in the person has to connect again."""
+
+    def __init__(self, credential: Credential) -> None:
+        # Its own HTTP client: a shared one would carry cookies between people.
+        super().__init__("", "")
+        self._credential = credential
+        self.ended = False
+
+    def credential(self) -> Credential:
+        if self.ended or self._credential is None or self._credential.expired:
+            raise LoginError(RECONNECT)
+        return self._credential
+
+    def _reauthenticate(self) -> Credential:
+        self.ended = True
+        raise LoginError(RECONNECT)
 
 
-class Signer:
-    """Signs small JSON payloads. Each `kind` has its own key, so a value
-    issued for one purpose never verifies as another."""
+class People:
+    """Warm clients for recently active people, keyed by their Zepp token."""
 
-    def __init__(self, secret: str, password: str) -> None:
-        # The password is mixed in so that changing it signs everyone out.
-        # The random secret is what keeps a client id, which anyone can
-        # request, from being a way to guess the password offline.
-        self._root = hmac.new(secret.encode(), b"v1\0" + password.encode(),
-                              hashlib.sha256).digest()
+    def __init__(self) -> None:
+        self._clients: OrderedDict[str, HostedClient] = OrderedDict()
+        self._lock = threading.Lock()
 
-    def mac(self, kind: str, data: str) -> str:
-        key = hmac.new(self._root, kind.encode(), hashlib.sha256).digest()
-        return _b64(hmac.new(key, data.encode(), hashlib.sha256).digest())
+    @staticmethod
+    def _key(grant: dict[str, Any]) -> str:
+        z = grant["z"]
+        return hashlib.sha256(json.dumps(
+            [z["user_id"], z["app_token"], z["region_host"]]).encode()).hexdigest()
 
-    def sign(self, kind: str, payload: dict[str, Any]) -> str:
-        data = _b64(json.dumps(payload, separators=(",", ":")).encode())
-        return f"{data}.{self.mac(kind, data)}"
+    def client(self, grant: dict[str, Any]) -> HostedClient:
+        key = self._key(grant)
+        with self._lock:
+            client = self._clients.get(key)
+            if client is None:
+                client = HostedClient(Credential.from_json(grant["z"]))
+                self._clients[key] = client
+            self._clients.move_to_end(key)
+            while len(self._clients) > MAX_WARM_CLIENTS:
+                self._clients.popitem(last=False)
+            return client
 
-    def verify(self, kind: str, value: str) -> dict[str, Any] | None:
-        data, _, mac = value.partition(".")
-        if not hmac.compare_digest(self.mac(kind, data).encode(), mac.encode()):
-            return None
-        payload = json.loads(_unb64(data))
-        if "exp" in payload and payload["exp"] < time.time():
-            return None
-        return payload
+    def ended(self, grant: dict[str, Any]) -> bool:
+        with self._lock:
+            client = self._clients.get(self._key(grant))
+            return client is not None and client.ended
+
+    def current(self) -> context.Session:
+        """The person whose token authorised the request being served."""
+        token = get_access_token()
+        grant = token.claims if token else None
+        if not grant or "z" not in grant:
+            raise LoginError("This request is not signed in.")
+        return context.Session(self.client(grant), ZoneInfo(grant["tz"]))
 
 
 def _fingerprint(client_id: str) -> str:
-    return _b64(hashlib.sha256(client_id.encode()).digest())
+    return b64(hashlib.sha256(client_id.encode()).digest())
 
 
-class SingleUserProvider(
-        OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
-    def __init__(self, public_url: str, password: str, secret: str) -> None:
+class GrantCode(AuthorizationCode):
+    grant: dict[str, Any]
+
+
+class GrantRefresh(RefreshToken):
+    grant: dict[str, Any]
+
+
+class ZeppProvider(
+        OAuthAuthorizationServerProvider[GrantCode, GrantRefresh, AccessToken]):
+    """OAuth for this server. A `grant` is one person's Zepp credential and
+    timezone; codes and tokens carry it from sign-in to each request."""
+
+    def __init__(self, public_url: str, secret: str, invite: str = "") -> None:
         self.public_url = public_url
         self.resource = f"{public_url}/mcp"
-        self._password = password
-        self._signer = Signer(secret, password)
-        self._codes: dict[str, AuthorizationCode] = {}
-        self._failures: deque[float] = deque()
+        self.invite = invite
+        self.people = People()
+        self.throttle = Throttle()
+        self._vault = Vault(secret)
+        self._codes: dict[str, GrantCode] = {}
 
     # -- clients ---------------------------------------------------------
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
@@ -151,22 +204,22 @@ class SingleUserProvider(
                 "Only Claude and ChatGPT callback URLs are accepted.")
         # The registration itself travels inside the client id, and the
         # client secret is derived from it, so neither needs storing.
-        client_info.client_id = self._signer.sign("client", {
+        client_info.client_id = self._vault.seal("client", {
             "r": uris, "m": client_info.token_endpoint_auth_method,
-            "g": client_info.grant_types, "n": secrets.token_hex(4)})
+            "g": client_info.grant_types})
         if client_info.client_secret is not None:
-            client_info.client_secret = self._signer.mac(
+            client_info.client_secret = self._vault.mac(
                 "client-secret", client_info.client_id)
             client_info.client_secret_expires_at = 0
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        payload = self._signer.verify("client", client_id)
+        payload = self._vault.open("client", client_id)
         if payload is None:
             return None
         return OAuthClientInformationFull.model_validate({
             "client_id": client_id,
             "client_secret": (None if payload["m"] == "none" else
-                              self._signer.mac("client-secret", client_id)),
+                              self._vault.mac("client-secret", client_id)),
             "redirect_uris": payload["r"], "grant_types": payload["g"],
             "token_endpoint_auth_method": payload["m"], "scope": SCOPE,
         })
@@ -177,7 +230,7 @@ class SingleUserProvider(
         if params.resource and params.resource.rstrip("/") not in (
                 self.resource, self.public_url):
             raise AuthorizeError("invalid_target", "Unknown resource.")
-        request = self._signer.sign("login", {
+        request = self._vault.seal("login", {
             "c": client.client_id, "u": str(params.redirect_uri),
             "x": params.redirect_uri_provided_explicitly,
             "p": params.code_challenge, "s": params.state,
@@ -185,138 +238,155 @@ class SingleUserProvider(
         return construct_redirect_uri(f"{self.public_url}/login", request=request)
 
     def login_request(self, value: str) -> dict[str, Any] | None:
-        return self._signer.verify("login", value)
+        return self._vault.open("login", value)
 
-    def throttled(self) -> bool:
-        while self._failures and self._failures[0] < time.time() - FAILURE_WINDOW:
-            self._failures.popleft()
-        return len(self._failures) >= MAX_FAILURES
+    def account_key(self, email: str) -> str:
+        """Stands in for the email address, which is never kept."""
+        return self._vault.mac("account", email.strip().lower())
 
-    def check_password(self, given: str) -> bool:
-        if hmac.compare_digest(given.encode(), self._password.encode()):
-            return True
-        self._failures.append(time.time())
-        return False
+    def zepp_login(self, email: str, password: str) -> Credential:
+        """Blocking. The device id is stable per account so that signing in
+        again does not look like another new phone."""
+        digest = hashlib.sha256(b"device" + self.account_key(email).encode()).digest()
+        device = str(uuid.UUID(bytes=digest[:16], version=4))
+        with httpx.Client(timeout=20) as http:
+            return auth.login(http, email.strip(), password, device=device)
 
-    def finish_login(self, request: dict[str, Any]) -> str:
+    def finish_login(self, request: dict[str, Any], credential: Credential,
+                     zone: str) -> str:
         """Issue a one-time code and return where to send the browser."""
         now = time.time()
         self._codes = {k: c for k, c in self._codes.items() if c.expires_at > now}
         code = secrets.token_urlsafe(32)
-        self._codes[code] = AuthorizationCode(
+        self._codes[code] = GrantCode(
             code=code, scopes=[SCOPE], expires_at=now + CODE_TTL,
             client_id=request["c"], code_challenge=request["p"],
             redirect_uri=request["u"],
             redirect_uri_provided_explicitly=request["x"],
-            resource=self.resource, subject=SUBJECT)
+            resource=self.resource,
+            grant={"z": credential.to_json(), "tz": zone})
         return construct_redirect_uri(request["u"], code=code, state=request["s"])
 
     # -- tokens ----------------------------------------------------------
     async def load_authorization_code(
             self, client: OAuthClientInformationFull,
-            authorization_code: str) -> AuthorizationCode | None:
+            authorization_code: str) -> GrantCode | None:
         return self._codes.get(authorization_code)
 
     async def exchange_authorization_code(
             self, client: OAuthClientInformationFull,
-            authorization_code: AuthorizationCode) -> OAuthToken:
+            authorization_code: GrantCode) -> OAuthToken:
         if self._codes.pop(authorization_code.code, None) is None:
             raise TokenError("invalid_grant", "Code already used.")
-        return self._issue(client)
+        return self._issue(client, authorization_code.grant)
 
     async def load_refresh_token(self, client: OAuthClientInformationFull,
-                                 refresh_token: str) -> RefreshToken | None:
-        payload = self._signer.verify("refresh", refresh_token)
-        if payload is None or payload["c"] != _fingerprint(client.client_id or ""):
+                                 refresh_token: str) -> GrantRefresh | None:
+        payload = self._vault.open("refresh", refresh_token)
+        if (payload is None or payload["c"] != _fingerprint(client.client_id or "")
+                or self.people.ended(payload["g"])):
             return None
-        return RefreshToken(token=refresh_token, client_id=client.client_id or "",
+        return GrantRefresh(token=refresh_token, client_id=client.client_id or "",
                             scopes=[SCOPE], expires_at=payload["exp"],
-                            subject=SUBJECT)
+                            grant=payload["g"])
 
     async def exchange_refresh_token(self, client: OAuthClientInformationFull,
-                                     refresh_token: RefreshToken,
+                                     refresh_token: GrantRefresh,
                                      scopes: list[str]) -> OAuthToken:
-        return self._issue(client)
+        return self._issue(client, refresh_token.grant)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        payload = self._signer.verify("access", token)
-        if payload is None or payload["a"] != self.resource:
+        payload = self._vault.open("access", token)
+        # Once Zepp has ended a sign-in, refusing the token here makes the
+        # assistant offer to reconnect rather than fail on every question.
+        if (payload is None or payload["a"] != self.resource
+                or self.people.ended(payload["g"])):
             return None
-        return AccessToken(token=token, client_id=payload["c"], scopes=[SCOPE],
-                           expires_at=payload["exp"], resource=self.resource,
-                           subject=SUBJECT)
+        return AccessToken(
+            token=token, client_id=payload["c"], scopes=[SCOPE],
+            expires_at=payload["exp"], resource=self.resource,
+            subject=self._vault.mac("subject", payload["g"]["z"]["user_id"]),
+            claims=payload["g"])
 
-    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        """Not advertised: signed tokens end by expiry or a key change."""
+    async def revoke_token(self, token: AccessToken | GrantRefresh) -> None:
+        """Not advertised: connections end by expiry or a key change."""
 
-    def _issue(self, client: OAuthClientInformationFull) -> OAuthToken:
+    def _issue(self, client: OAuthClientInformationFull,
+               grant: dict[str, Any]) -> OAuthToken:
         now = int(time.time())
+        # Nothing outlives the Zepp sign-in it carries.
+        end = int(grant["z"]["expires_at"]) - 3600
+        if end <= now:
+            raise TokenError("invalid_grant", "The Zepp sign-in has expired.")
         who = _fingerprint(client.client_id or "")
+        access_end = min(now + ACCESS_TTL, end)
         return OAuthToken(
-            access_token=self._signer.sign("access", {
-                "c": who, "a": self.resource, "exp": now + ACCESS_TTL}),
-            refresh_token=self._signer.sign("refresh", {
-                "c": who, "exp": now + REFRESH_TTL, "n": secrets.token_hex(8)}),
-            expires_in=ACCESS_TTL, scope=SCOPE)
+            access_token=self._vault.seal("access", {
+                "c": who, "a": self.resource, "exp": access_end, "g": grant}),
+            refresh_token=self._vault.seal("refresh", {
+                "c": who, "exp": end, "g": grant}),
+            expires_in=access_end - now, scope=SCOPE)
 
 
-_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect to Zepp</title><style>
-:root{{color-scheme:light dark}}
-body{{font:16px/1.5 system-ui,sans-serif;max-width:22rem;margin:12vh auto;padding:0 1.25rem}}
-input,button{{font:inherit;width:100%;box-sizing:border-box;padding:.7rem;margin-top:.5rem}}
-[role=alert]{{color:#c62828}}</style></head><body>
-<h1>Connect to Zepp</h1>{body}</body></html>"""
-
-
-def _page(body: str, status: int = 200, redirect_origin: str = "") -> HTMLResponse:
-    return HTMLResponse(_PAGE.format(body=body), status, headers={
-        # Browsers apply form-action to the redirect after the form as well.
-        "Content-Security-Policy":
-            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
-            f"frame-ancestors 'none'; form-action 'self' {redirect_origin}".strip(),
-        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-        "X-Content-Type-Options": "nosniff"})
-
-
-def _form(value: str, origin: str, error: str = "", status: int = 200) -> Response:
-    alert = f'<p role="alert">{html.escape(error)}</p>' if error else ""
-    return _page(
-        f"<p><strong>{html.escape(urlsplit(origin).hostname or '')}</strong> is asking "
-        "to read your Zepp health data. Continue only if you started this "
-        f"yourself just now.</p>{alert}"
-        '<form method="post" action="/login">'
-        f'<input type="hidden" name="request" value="{html.escape(value)}">'
-        '<label>Access password<input type="password" name="password" required '
-        'autofocus autocomplete="current-password"></label>'
-        "<button>Allow access</button></form>", status, origin)
-
-
-async def login_page(provider: SingleUserProvider, request: Request) -> Response:
-    if request.method == "POST":
-        fields: Any = await request.form()
-    else:
-        fields = request.query_params
-    value = str(fields.get("request") or "")
-    pending = provider.login_request(value)
+async def handle_login(provider: ZeppProvider, request: Request) -> Response:
+    source: Any = (await request.form() if request.method == "POST"
+                   else request.query_params)
+    fields = {k: v for k, v in source.items() if isinstance(v, str)}
+    pending = provider.login_request(fields.get("request", ""))
     if pending is None:
-        return _page("<p>This login link has expired. Start again from your "
-                     "assistant's connector settings.</p>", 400)
+        return login_page.page(
+            "<p>This sign-in link has expired. Start again from your "
+            "assistant's connector settings.</p>", 400)
     target = urlsplit(pending["u"])
     origin = f"{target.scheme}://{target.netloc}"
+    needs_invite = bool(provider.invite)
     if request.method != "POST":
-        return _form(value, origin)
-    if provider.throttled():
-        return _form(value, origin, "Too many wrong passwords. Wait 15 minutes.", 429)
-    if not provider.check_password(str(fields.get("password") or "")):
-        return _form(value, origin, "That password is not right.", 401)
-    return RedirectResponse(provider.finish_login(pending), 303,
+        return login_page.form({"request": fields["request"]}, origin, needs_invite)
+
+    def again(error: str, status: int) -> Response:
+        return login_page.form(fields, origin, needs_invite, error, status)
+
+    email, password = fields.get("email", "").strip(), fields.get("password", "")
+    zone = canonical_zone(fields.get("tz", ""))
+    if not email or not password:
+        return again("Enter your Zepp email and password.", 400)
+    if zone is None:
+        return again("That timezone is not recognised. Use a name such as "
+                     "Asia/Kolkata or Europe/London.", 400)
+
+    account = provider.account_key(email)
+    stamp = provider.throttle.reserve(account)
+    if stamp is None:
+        return again("Too many failed sign-ins. Wait an hour, and check the "
+                     "password in the Zepp app first.", 429)
+    if needs_invite and not hmac.compare_digest(
+            fields.get("invite", "").encode(), provider.invite.encode()):
+        return again("That invite code is not right.", 401)
+    try:
+        credential = await anyio.to_thread.run_sync(
+            provider.zepp_login, email, password)
+    except LoginError as exc:
+        if exc.rejected:
+            count = (f" Zepp counts this as failed attempt {exc.attempts} of "
+                     f"{exc.maximum} before it locks the account."
+                     if exc.attempts and exc.maximum else "")
+            return again("Zepp did not accept that email and password. If you "
+                         "normally sign in with Google, Apple or similar, the "
+                         f"account may need its own password first.{count}", 401)
+        provider.throttle.release(account, stamp)
+        log.warning("Zepp sign-in failed: %s", exc)
+        return again("Zepp sign-in is not working right now. Try later.", 502)
+    except httpx.HTTPError as exc:
+        provider.throttle.release(account, stamp)
+        log.warning("Zepp unreachable: %s", type(exc).__name__)
+        return again("Zepp could not be reached. Try again in a minute.", 502)
+    provider.throttle.release(account, stamp)
+    return RedirectResponse(provider.finish_login(pending, credential, zone), 303,
                             headers={"Cache-Control": "no-store"})
 
 
 def build_app(server: Any, env: dict[str, str]) -> Any:
-    """Attach the login to `server` and return the web app to serve."""
+    """Attach the sign-in to `server` and return the web app to serve."""
     url = (env.get("ZEPP_PUBLIC_URL") or env.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
     parts = urlsplit(url)
     local = parts.hostname in ("localhost", "127.0.0.1")
@@ -324,23 +394,20 @@ def build_app(server: Any, env: dict[str, str]) -> Any:
             parts.scheme == "https" or (local and parts.scheme == "http")):
         raise ConfigError("ZEPP_PUBLIC_URL must be this server's address, such as "
                           "https://my-zepp.example.com, with no path.")
-    password = env.get("ZEPP_ACCESS_PASSWORD", "")
     secret = env.get("ZEPP_SECRET_KEY", "")
-    if len(password) < MIN_PASSWORD:
-        raise ConfigError(f"ZEPP_ACCESS_PASSWORD must be at least {MIN_PASSWORD} characters.")
     if len(secret) < MIN_SECRET:
-        raise ConfigError(f"ZEPP_SECRET_KEY must be at least {MIN_SECRET} random characters.")
-    if password == env.get("ZEPP_PASSWORD"):
-        raise ConfigError("ZEPP_ACCESS_PASSWORD must differ from your Zepp password.")
+        raise ConfigError(
+            f"ZEPP_SECRET_KEY must be at least {MIN_SECRET} random characters.")
 
-    provider = SingleUserProvider(url, password, secret)
+    provider = ZeppProvider(url, secret, env.get("ZEPP_INVITE_CODE", ""))
+    context.install(provider.people.current)
     # An unmodelled endpoint can return data the named tools strip out, such
     # as device pairing keys. Keep that on the local, stdio-only server.
     server.remove_tool("zepp_raw_request")
 
     @server.custom_route("/login", methods=["GET", "POST"])
     async def login(request: Request) -> Response:
-        return await login_page(provider, request)
+        return await handle_login(provider, request)
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> Response:
@@ -348,7 +415,6 @@ def build_app(server: Any, env: dict[str, str]) -> Any:
 
     # The constructor's own wiring, applied late so that the stdio server
     # never carries auth settings.
-    from mcp.server.auth.provider import ProviderTokenVerifier
     server.settings.auth = AuthSettings(
         issuer_url=url, resource_server_url=provider.resource,
         required_scopes=[SCOPE],
@@ -357,25 +423,13 @@ def build_app(server: Any, env: dict[str, str]) -> Any:
     server._auth_server_provider = provider
     server._token_verifier = ProviderTokenVerifier(provider)
 
-    return server.streamable_http_app(
+    app = server.streamable_http_app(
         # No session state, so a restart mid-conversation is invisible.
         stateless_http=True, json_response=True, host="0.0.0.0",
         transport_security=TransportSecuritySettings(
             allowed_hosts=[parts.netloc], allowed_origins=_BROWSER_ORIGINS))
-
-
-def prepare_environment() -> None:
-    """Settings a disposable cloud machine needs, before any tool runs."""
-    zone = os.environ.get("ZEPP_TIMEZONE")
-    if not zone:
-        raise ConfigError("ZEPP_TIMEZONE is required, such as Asia/Kolkata. The host "
-                          "runs in UTC, which would put 'today' on the wrong day.")
-    os.environ["TZ"] = zone
-    if hasattr(time, "tzset"):
-        time.tzset()
-    # Without this, each restart would look like a new phone to Zepp.
-    os.environ.setdefault("ZEPP_DEVICE_ID", str(uuid.uuid5(
-        uuid.NAMESPACE_OID, "zepp-mcp:" + os.environ.get("ZEPP_EMAIL", ""))))
+    app.state.provider = provider
+    return app
 
 
 def main() -> None:
@@ -383,11 +437,10 @@ def main() -> None:
 
     from .server import server
     try:
-        prepare_environment()
         app = build_app(server, dict(os.environ))
     except ConfigError as exc:
         raise SystemExit(f"zepp-mcp-remote: {exc}") from None
-    # Access logs would record login links.
+    # Access logs would record sign-in links.
     uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"),
                 port=int(os.environ.get("PORT", "8000")), access_log=False)
 

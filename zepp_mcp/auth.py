@@ -68,7 +68,18 @@ _STEP2_HEADERS = {
 
 
 class LoginError(RuntimeError):
-    """Login failed. Message is safe to surface; it never contains secrets."""
+    """Login failed. Message is safe to surface; it never contains secrets.
+
+    `rejected` is True only when Zepp itself refused the credentials, which
+    is what counts toward its lockout.
+    """
+
+    def __init__(self, message: str, rejected: bool = False,
+                 attempts: str | None = None, maximum: str | None = None) -> None:
+        super().__init__(message)
+        self.rejected = rejected
+        self.attempts = attempts
+        self.maximum = maximum
 
 
 @dataclass
@@ -129,7 +140,7 @@ def _region_host(payload: dict[str, Any]) -> str:
 
 
 def login(client: httpx.Client, email: str, password: str,
-          country: str = "US") -> Credential:
+          country: str = "US", device: str | None = None) -> Credential:
     """Two-step password login. Exactly one attempt at each step."""
     response = client.post(
         f"https://{_AUTH_HOST}/v2/registrations/tokens",
@@ -148,14 +159,17 @@ def login(client: httpx.Client, email: str, password: str,
         raise LoginError(
             f"Zepp login rejected the credentials: {error}{detail}. "
             "Check ZEPP_EMAIL and ZEPP_PASSWORD. This is not retried "
-            "automatically -- repeated failures lock the account."
+            "automatically -- repeated failures lock the account.",
+            # No error code means Zepp failed, not that it judged the password.
+            rejected="error" in query or response.status_code in (400, 401, 403),
+            attempts=attempts, maximum=maximum,
         )
 
     # Step 2: exchange the one-time code for a long-lived app token.
     response = client.post(
         f"https://{_DEFAULT_DATA_HOST}/v2/client/login",
         timeout=20, headers=_STEP2_HEADERS, data={
-            "code": access_code, "device_id": device_id(),
+            "code": access_code, "device_id": device or device_id(),
             "grant_type": "access_token", "third_name": "huami",
             "app_name": _CLIENT_APP_NAME, "country_code": country,
             "device_model": "android_phone", "app_version": "9.12.5",
@@ -209,12 +223,8 @@ def device_id() -> str:
     Not a secret, just an opaque identifier -- kept stable across logins so
     a re-login (e.g. after the cached token expires or a 401) doesn't look
     like a new device registering under the account. See the module
-    docstring for why that matters. ZEPP_DEVICE_ID overrides it on hosts
-    whose disk does not survive a restart.
+    docstring for why that matters.
     """
-    override = os.environ.get("ZEPP_DEVICE_ID")
-    if override:
-        return override
     if not cache_enabled():
         return str(uuid.uuid4())
     path = device_id_path()

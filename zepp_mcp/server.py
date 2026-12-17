@@ -15,7 +15,7 @@ from typing import Any, Literal
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from . import analysis, body, decode, events, metrics, sports, workouts
+from . import analysis, body, context, decode, events, metrics, sports, workouts
 from . import client as api
 from .auth import describe_expiry
 from .codes import format_pace
@@ -64,6 +64,9 @@ _client: api.ZeppClient | None = None
 
 def _get_client() -> api.ZeppClient:
     global _client
+    session = context.session()
+    if session is not None:
+        return session.client
     if _client is None:
         _client = api.from_env()
     return _client
@@ -80,7 +83,7 @@ class _BadInput(ValueError):
 def _range(from_date: str | None, to_date: str | None,
            days: int = 7) -> tuple[str, str]:
     if from_date and not to_date:
-        to_date = dt.date.today().isoformat()
+        to_date = context.today().isoformat()
     if to_date and not from_date:
         from_date = (dt.date.fromisoformat(to_date)
                      - dt.timedelta(days=days)).isoformat()
@@ -129,6 +132,9 @@ def _user_tz() -> dt.tzinfo:
     IANA name) wins; then the machine's named zone, since this server runs
     on the user's own machine; a fixed offset only as the last resort.
     """
+    session = context.session()
+    if session is not None:
+        return session.zone
     name = os.environ.get("ZEPP_TIMEZONE")
     if name:
         resolved = events.zone(name, dt.UTC)
@@ -244,7 +250,7 @@ def zepp_heart_rate(
     """Args: date as YYYY-MM-DD (default today). Set include_series for all
     1440 per-minute values; otherwise only statistics are returned."""
     try:
-        day = date or dt.date.today().isoformat()
+        day = date or context.today().isoformat()
         outcome = api.band_data(_get_client(), day, day)
     except Exception as exc:
         return _fail(exc)
@@ -362,7 +368,7 @@ def zepp_sleep(
         if from_date or to_date:
             start, end = _range(from_date, to_date)
         else:
-            day = date or dt.date.today().isoformat()
+            day = date or context.today().isoformat()
             start, end = _range(day, day)
         client = _get_client()
         collected = api.band_data_range(client, start, end)
@@ -1290,8 +1296,11 @@ def zepp_auth_status() -> dict[str, Any]:
         "region_host": credential.region_host,
         "country_code": credential.country_code,
         "token_expires_at": describe_expiry(credential),
-        "note": "Only the API token is cached on disk. No health data is "
-                "stored by this server.",
+        "note": ("Signed in through this connection. The server stores "
+                 "neither the Zepp password nor health data."
+                 if context.session() is not None else
+                 "Only the API token is cached on disk. No health data is "
+                 "stored by this server."),
     }
 
 

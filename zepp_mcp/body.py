@@ -29,6 +29,8 @@ import datetime as dt
 import json
 from typing import Any
 
+from . import context
+
 # summary key -> output key, for fields whose presence (not just decoding)
 # is optional and scale/source-dependent. All are measurements where 0 is
 # not a valid reading (nobody has 0% body fat or 0 kg of bone), so a zero or
@@ -158,7 +160,7 @@ def profile(data: dict[str, Any], today: dt.date | None = None) -> dict[str, Any
         except ValueError:
             year = month = 0
         if year and 1 <= month <= 12:
-            today = today or dt.date.today()
+            today = today or context.today()
             # Birth month only: age is exact except within the birth month.
             out["age_years"] = today.year - year - (1 if today.month < month else 0)
     gender = _number(data.get("gender"))
