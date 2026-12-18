@@ -65,3 +65,8 @@ that, and with health data passing through. Tell them so.
 - Only Claude and ChatGPT callback URLs are accepted.
 - `zepp_raw_request` is not available, because it can return details the other
   tools remove, such as device pairing keys.
+
+## Keeping it running
+
+Updates, re-connecting, secrets and troubleshooting are in
+[maintenance.md](maintenance.md).
