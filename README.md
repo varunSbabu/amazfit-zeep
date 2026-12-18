@@ -4,16 +4,16 @@
 
 **Read your Zepp / Amazfit health and workout data from any MCP client.**
 
-**🖥️ 100% local · stdio transport · no server, no cloud relay, no third party**
+**🖥️ Local by default over stdio · optional self-hosted mode for phone apps · no third party**
 
-[![CI](https://github.com/DhavalBhimani44/zepp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/DhavalBhimani44/zepp-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/varunSbabu/amazfit-zeep/actions/workflows/ci.yml/badge.svg)](https://github.com/varunSbabu/amazfit-zeep/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![MCP](https://img.shields.io/badge/MCP-server-000000.svg)](https://modelcontextprotocol.io)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](CODE_OF_CONDUCT.md)
 [![Runs locally](https://img.shields.io/badge/runs-100%25%20locally-success.svg)](#architecture)
-[![Transport: stdio](https://img.shields.io/badge/transport-stdio-informational.svg)](#architecture)
+[![Transport: stdio · HTTP](https://img.shields.io/badge/transport-stdio%20%C2%B7%20HTTP-informational.svg)](#architecture)
 
 </div>
 
@@ -38,9 +38,28 @@ Built on the private Zepp mobile API, with every decoder verified against
 real captured responses.
 
 > [!NOTE]
-> ### This runs entirely on your own machine
+> ### About this fork
 >
-> `zepp-mcp` is a **local stdio server**. Your MCP client launches it as a
+> This is a fork of [DhavalBhimani44/zepp-mcp](https://github.com/DhavalBhimani44/zepp-mcp).
+> It adds:
+>
+> - **A self-hosted mode for phone apps.** Deploy your own copy (a Render
+>   Blueprint is included) and connect it to Claude or ChatGPT, including
+>   their phone apps. Each person signs in with their own Zepp account. See
+>   [docs/remote.md](docs/remote.md) and [docs/maintenance.md](docs/maintenance.md).
+> - **Coaching tools.** Compare two periods, check recovery before training,
+>   track a weekly plan, correlate any two daily measures, and measure sleep
+>   regularity. See [Tools](#tools).
+> - **Strength by muscle group.** Exercise names for the watch's exercise
+>   codes, and sets per muscle and per push / pull / legs / core.
+> - **Fixes.** Workouts are filtered to the requested dates (Zepp's history
+>   route ignores them, so a 7-day summary had counted ten weeks), and legacy
+>   timezone names such as Asia/Calcutta resolve to the current name.
+
+> [!NOTE]
+> ### By default, this runs entirely on your own machine
+>
+> In its default mode `zepp-mcp` is a **local stdio server**. Your MCP client launches it as a
 > child process on your laptop and talks to it over stdin/stdout — the same
 > way it runs any local command.
 >
@@ -50,6 +69,10 @@ real captured responses.
 > - **Your credentials stay in a local `.env`**, never in a client config file.
 > - **The only outbound connection** is HTTPS from your machine to Zepp's API,
 >   read-only, exactly as the Zepp app does it.
+> - **Hosting is opt-in.** Phone apps cannot start a local program, so there
+>   is a separate mode you can deploy yourself ([docs/remote.md](docs/remote.md)).
+>   In that mode your data passes through the server you deploy, and nothing
+>   above about "no open port" applies to it.
 >
 > See [Architecture](#architecture) for the full picture.
 
@@ -107,17 +130,27 @@ real captured responses.
 - **Smart-scale body composition.** Weight, height and BMI, plus body fat,
   water and muscle percentages, bone mass, visceral fat and BMR when synced
   from a real bio-impedance scale rather than a manual entry.
+- **Coaching.** *"Am I improving?"*, *"Should I train hard today?"*, *"How is
+  this week going against my plan?"*, *"Is my stress higher after short
+  nights?"* and *"How regular is my sleep?"* are each one tool call, with
+  every derived number labelled as derived.
+- **Strength by muscle group.** Sets per muscle and per region, from the
+  exercise codes the watch logs. Ten codes are named from the Zepp app; name
+  the rest with `ZEPP_EXERCISE_CODES`.
+- **Heart-rate zones across workouts.** Minutes in each of the watch's own
+  zones, per week, month or sport.
 - **Honest about uncertainty.** Unverified units are flagged, unknown sport
   codes are named as unknown, and an empty response is never reported as
   confirmed absence.
 - **Nothing stored.** No health data touches disk. Only the API token is
   cached, so restarts don't trigger a fresh login.
-- **Local by construction.** A stdio child process on your machine. No
-  hosted service, no relay, no listening port.
+- **Local by default.** A stdio child process on your machine, with no relay
+  and no listening port. Hosting for phone apps is a separate, opt-in mode
+  you deploy yourself.
 
 ## Setup for Users
 
-If you just want to use the server with your MCP client, you don't need to clone the repository. You can run it directly using `uvx` (the [uv](https://docs.astral.sh/uv/) tool runner).
+If you just want to use the server with your MCP client, you don't need to clone the repository. You can run it directly using `uvx` (the [uv](https://docs.astral.sh/uv/) tool runner), which fetches this fork from GitHub. The package is not on PyPI, so a bare `uvx zepp-mcp` will not find it; `uvx` needs Git installed to fetch from GitHub.
 
 <details open>
 <summary><b>Claude Desktop</b></summary>
@@ -129,7 +162,7 @@ Add the server to your `claude_desktop_config.json` and pass your credentials se
   "mcpServers": {
     "zepp": {
       "command": "uvx",
-      "args": ["zepp-mcp"],
+      "args": ["--from", "git+https://github.com/varunSbabu/amazfit-zeep", "zepp-mcp"],
       "env": {
         "ZEPP_EMAIL": "your-email@example.com",
         "ZEPP_PASSWORD": "your-password"
@@ -154,7 +187,7 @@ Install the server globally for Claude Code. Make sure to pass your credentials 
 ```bash
 export ZEPP_EMAIL="your-email@example.com"
 export ZEPP_PASSWORD="your-password"
-claude mcp add zepp -s user -- uvx zepp-mcp
+claude mcp add zepp -s user -- uvx --from git+https://github.com/varunSbabu/amazfit-zeep zepp-mcp
 ```
 
 `-s user` makes it available in every project. Verify with `claude mcp list`.
@@ -171,7 +204,7 @@ Create or edit `~/.gemini/config/mcp_config.json` (global, applies to all projec
   "mcpServers": {
     "zepp": {
       "command": "uvx",
-      "args": ["zepp-mcp"],
+      "args": ["--from", "git+https://github.com/varunSbabu/amazfit-zeep", "zepp-mcp"],
       "env": {
         "ZEPP_EMAIL": "your-email@example.com",
         "ZEPP_PASSWORD": "your-password"
@@ -206,7 +239,7 @@ Everything below about running only on your machine describes the local setup.
 If you want to contribute, run tests, or modify the code locally. Requires [uv](https://docs.astral.sh/uv/) and Python 3.11+.
 
 ```bash
-git clone https://github.com/DhavalBhimani44/zepp-mcp.git
+git clone https://github.com/varunSbabu/amazfit-zeep.git zepp-mcp
 cd zepp-mcp
 uv sync
 
@@ -279,9 +312,10 @@ Credentials are read from your local `.env`.
 
 ## Architecture
 
-Everything inside the dashed box runs on your laptop. There is no server in
-the middle, and the single outbound connection is the same HTTPS call the
-Zepp app itself makes.
+This is the default, local mode. Everything inside the dashed box runs on
+your laptop. There is no server in the middle, and the single outbound
+connection is the same HTTPS call the Zepp app itself makes. The optional
+hosted mode is described in [docs/remote.md](docs/remote.md).
 
 ```mermaid
 flowchart TB
@@ -292,8 +326,8 @@ flowchart TB
 
         subgraph proc["zepp-mcp · local child process"]
             direction TB
-            tools["<b>server.py</b><br/>14 MCP tools"]
-            norm["<b>workouts.py · decode.py · events.py · analysis.py</b><br/>stream decoding · lap splitting · event decoding<br/>sentinel stripping · unit attribution · aggregates"]
+            tools["<b>server.py</b><br/>20 MCP tools · 4 prompts"]
+            norm["<b>workouts.py · decode.py · events.py · analysis.py · insights.py</b><br/>stream decoding · lap splitting · event decoding<br/>sentinel stripping · unit attribution · aggregates"]
             http["<b>client.py</b><br/>empty-200 classifier · re-auth once<br/>pagination · in-memory cache · pacing"]
             auth["<b>auth.py</b><br/>password login · region discovery"]
             tools --> norm
@@ -381,8 +415,10 @@ is in [docs/capability-matrix.md](docs/capability-matrix.md).
 
 This is health data. The design reflects that.
 
-- **Nothing is hosted.** `zepp-mcp` is a local stdio process. There is no
-  backend I run, no account to create, and no relay your data passes through.
+- **Nothing is hosted by default.** `zepp-mcp` is a local stdio process.
+  There is no backend anyone runs for you, no account to create, and no relay
+  your data passes through. If you deploy the optional hosted mode, read
+  [what that server handles](docs/remote.md#what-the-server-handles) first.
 - **No health data is written to disk.** Responses are cached in memory
   only, and never for long: anything covering the last week (or coming back
   empty) expires after five minutes, because a watch that syncs late fills
@@ -566,12 +602,15 @@ confirmation of the units flagged above.
 
 ## Security
 
-The threat surface is deliberately small: a local process with no listening
-port, one outbound HTTPS destination, and a single credential file.
+In the default mode the threat surface is deliberately small: a local
+process with no listening port, one outbound HTTPS destination, and a single
+credential file. The hosted mode's protections (sign-in limits, sealed
+tokens, an optional invite code, callback allowlist) are listed in
+[docs/remote.md](docs/remote.md).
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a
 public issue for anything credential-related.
 
 ## License
 
-[MIT](LICENSE) © 2026 Dhaval Bhimani
+[MIT](LICENSE) © 2026 Dhaval Bhimani. This fork's additions are released under the same license.
