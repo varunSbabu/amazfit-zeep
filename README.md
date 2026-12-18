@@ -342,8 +342,21 @@ does not mean a fresh login against Zepp's shared 10-attempt lockout.
 | `zepp_body_composition` | Smart-scale weight, BMI, and (real scale sync only) body fat/water/muscle %, bone mass, visceral fat, BMR |
 | `zepp_profile` | Height, weight, age, wear hand, paired devices. Never names, locations or device keys |
 | `zepp_describe_schema` | The metric catalogue: units, sources, verification level, known gaps |
+| `zepp_compare_periods` | Two periods side by side (default the last 7 complete days against the 7 before): sleep, bedtime, resting HR, readiness, HRV, stress, steps, PAI, workouts, each marked better, worse or about the same |
+| `zepp_recovery_check` | Should I train hard today? This morning's HRV, resting HR, breathing rate, sleep and readiness against your own last 30 days, plus training-load change: `go_hard`, `normal_session` or `take_it_easy`, with reasons |
+| `zepp_plan_check` | A week against your targets: daily steps, strength and cardio sessions, cardio and zone-2 minutes, PAI, sleep hours, bedtime |
+| `zepp_correlate` | How one daily measure moves with another (sleep vs stress, training vs next night's sleep), with a lag, the days it rests on and a plain comparison |
+| `zepp_sleep_regularity` | Sleep onset and wake-time consistency, sleep debt against a target, nights before a bedtime goal, weekday vs weekend timing |
+| `zepp_muscle_groups` | Strength sets per muscle and per region (push, pull, legs, core), sets per exercise, and how many sets have no named exercise |
 | `zepp_raw_request` | Arbitrary GET, for endpoints not modelled yet |
 | `zepp_auth_status` | Token expiry and region host |
+
+Workout totals also carry minutes in each heart-rate zone, using the
+watch's own zone boundaries.
+
+The server offers four ready-made prompts that clients can show in a menu:
+**Weekly review**, **Morning check-in**, **Plan progress** and **Monthly
+health report**.
 
 Every value says whether it was **measured** by the watch or **derived** by
 the server (aggregate pace, weighted averages, trends), and every metric
@@ -357,6 +370,7 @@ is in [docs/capability-matrix.md](docs/capability-matrix.md).
 | `ZEPP_EMAIL`, `ZEPP_PASSWORD` | — | Credentials, from `.env` or the environment |
 | `ZEPP_TIMEZONE` | system zone | IANA zone for data that carries none (stress, PAI) |
 | `ZEPP_SPORT_CODES` | — | JSON (or a path to a JSON file) naming sport codes you have checked in the Zepp app, e.g. `{"17": "tennis"}` |
+| `ZEPP_EXERCISE_CODES` | — | JSON (or a path to a JSON file) naming strength exercise codes, e.g. `{"6": "bench press"}`; muscles are worked out from the name, or give them: `{"60": {"name": "cable fly", "primary": ["chest"]}}` |
 | `ZEPP_TOKEN_CACHE` | `~/.zepp-mcp/token.json` | Path, or `off` |
 | `ZEPP_RESPONSE_CACHE` | on | In-memory response cache; `off` disables it. Never written to disk |
 | `ZEPP_MIN_REQUEST_INTERVAL` | `0.35` | Seconds between outbound requests |
@@ -486,7 +500,7 @@ time too.
 | --- | --- |
 | Live verification | The 2026-10-31 expansion was verified against the committed corpus, not a live account. [`tools/probe_candidates.py`](tools/probe_candidates.py) settles the open rows; `ZEPP_LIVE=1 uv run pytest tests/test_live.py` checks every tool live. |
 | Rolling training load, VO₂ max series | `WatchSportStatistics` is now called with the parameters other clients use, but its response has never been captured, so it is returned undecoded. Per-workout `exercise_load` and `VO2_max` are verified. |
-| Strength exercise names | Sets, reps, per-set load and rest are decoded; exercise codes have no verified name table. The load column's unit (kg or lb) is unverified. |
+| Strength exercise names | Zepp's cloud sends only a code per set; the Zepp app holds the names. Ten codes are named by matching sessions in the app set for set (2, 4, 5, 6, 13, 14, 62, 63, 64, 65; see `exercise_codes` in `zepp_describe_schema`), and code 0 is a set with no exercise chosen. Name the rest with `ZEPP_EXERCISE_CODES` by comparing a session's Set Details in the app with its sets, in order. Muscles are general anatomy from the exercise name, not a measurement. The load column's unit (kg or lb) is unverified. |
 | Lap column names | Swim columns 1, 13 and 14 and strength columns 1/4/5/21/22/28 are confirmed. The rest are inferred or raw. |
 | `pool_swim_pace`, HRV SDNN, skin-temperature offset, Body Charge components | Units or meanings unconfirmed; flagged `_unverified`. |
 | RTPC | Present on every sport, reads a constant 21 outside running, meaning unconfirmed. |
@@ -514,6 +528,8 @@ zepp_mcp/           the server
   events.py         readiness, HRV, respiratory rate, stress, PAI, SpO2, Body Charge
   workouts.py       index row -> normalised, sport-aware summary
   analysis.py       aggregates, records, trends (all derived, all labelled)
+  insights.py       period comparison, recovery, correlation, sleep regularity, plan targets
+  exercises.py      strength exercise codes, names and muscle groups
   metrics.py        metric catalogue: units, sources, verification levels
   sports.py         every sport code, with confidence, family and sources
   codes.py          confirmed sport codes, sleep stages, sentinels

@@ -15,7 +15,8 @@ from typing import Any, Literal
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from . import analysis, body, context, decode, events, metrics, sports, workouts
+from . import (analysis, body, context, decode, events, exercises, insights,
+               metrics, sports, workouts)
 from . import client as api
 from .auth import describe_expiry
 from .codes import format_pace
@@ -51,7 +52,10 @@ server = MCPServer(
         "last 30 days gone'), zepp_workout_stats for training volume, "
         "records and per-workout trends, and zepp_health_metrics for "
         "readiness, HRV, resting HR, stress, SpO2, respiratory rate, PAI and "
-        "Body Charge."
+        "Body Charge. For coaching questions: zepp_compare_periods ('am I "
+        "improving?'), zepp_recovery_check ('should I train hard today?'), "
+        "zepp_plan_check (weekly targets), zepp_correlate ('does X affect "
+        "Y?'), zepp_sleep_regularity and zepp_muscle_groups."
     ),
 )
 
@@ -438,9 +442,29 @@ def _sports_seen(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(seen.values(), key=lambda e: -e["workouts"])
 
 
+def _workout_history(client: api.ZeppClient, start: str,
+                     end: str) -> api.Collected:
+    """Workout rows that started within the dates, in their own timezone.
+
+    Zepp's history route ignores from_date/to_date and returns recent
+    workouts whatever the range, so the range is applied here. Without this,
+    a 7-day summary counted ten weeks of workouts.
+    """
+    collected = api.workout_history_all(client, start, end)
+    kept = []
+    for row in collected.items:
+        when = workouts._iso(row.get("trackid"), workouts._zone(row))
+        if when is None or start <= when[:10] <= end:
+            kept.append(row)
+    collected.items = kept
+    if collected.status == "ok" and not kept:
+        collected.status = "no_data"
+    return collected
+
+
 def _workouts(client: api.ZeppClient, start: str, end: str,
               sport: str | None = None) -> tuple[list[dict[str, Any]], api.Collected]:
-    collected = api.workout_history_all(client, start, end)
+    collected = _workout_history(client, start, end)
     items = [workouts.normalise(r) for r in collected.items]
     if sport:
         items = [i for i in items if sports.matches(i, sport)]
@@ -593,7 +617,7 @@ def _lactate_threshold_estimates(client: api.ZeppClient, start: str,
             events.sort(key=lambda e: e.get("date") or "")
             return events, "lactate_threshold_events"
 
-    history = api.workout_history_all(client, start, end)
+    history = _workout_history(client, start, end)
     if not history.items:
         return [], "workout_rows"
     estimates = []
@@ -673,7 +697,7 @@ def zepp_training_thresholds(
         start, end = _range(from_date, to_date, days=180)
         estimates, source = _lactate_threshold_estimates(client, start, end)
         vo2_max, without = None, 0
-        history = api.workout_history_all(client, start, end)
+        history = _workout_history(client, start, end)
         if history.items:
             runs = [workouts.normalise(r) for r in history.items]
             runs = [r for r in runs if r["sport"] == "outdoor_running"]
@@ -1182,6 +1206,7 @@ def zepp_profile(include_devices: bool = True) -> dict[str, Any]:
 def zepp_describe_schema() -> dict[str, Any]:
     return {
         "sport_codes": sports.describe(),
+        "exercise_codes": exercises.describe(),
         "stream_units": {
             name: {"unit": spec.unit, "encoding": spec.encoding,
                    "verified": spec.verified}
@@ -1200,8 +1225,9 @@ def zepp_describe_schema() -> dict[str, Any]:
                         "splits": decode.SPLIT_COLUMNS},
         "known_gaps": [
             "Strength exercise codes (exercise_code / actionType) are the "
-            "watch's own movement ids; no code-to-name table is verified, so "
-            "sets are grouped by code, not named. The per-set load column's "
+            "watch's own movement ids. Zepp's cloud sends no names: only the "
+            "codes in exercise_codes are named (from the Zepp app, or the "
+            "user's ZEPP_EXERCISE_CODES). The per-set load column's "
             "unit (kg or lb) is unverified.",
             "Activity-stage modes 1 and 7 are unnamed low-cadence activity; "
             "3 (walking) and 4 (running) are named from cadence and speed, "
@@ -1302,6 +1328,470 @@ def zepp_auth_status() -> dict[str, Any]:
                  "Only the API token is cached on disk. No health data is "
                  "stored by this server."),
     }
+
+
+# --------------------------------------------------------------------------
+# Coaching: comparisons, recovery, plan targets, correlations, regularity
+# --------------------------------------------------------------------------
+
+# Which fetches each daily-table field needs.
+_FIELD_SOURCE = {
+    "steps": "band", "sleep_minutes": "band", "deep_sleep_minutes": "band",
+    "rem_sleep_minutes": "band", "sleep_score": "band",
+    "sleep_efficiency_percent": "band", "bedtime_minutes": "band",
+    "wake_minutes": "band", "resting_heart_rate": "band",
+    "readiness": "readiness", "hrv": "readiness", "stress": "stress",
+    "pai": "pai", "body_charge": "body_charge",
+    "respiratory_rate": "respiratory_rate", "workout_minutes": "workouts",
+    "exercise_load": "workouts", "strength_sets": "workouts",
+}
+
+DailyField = Literal[
+    "steps", "sleep_minutes", "deep_sleep_minutes", "rem_sleep_minutes",
+    "sleep_score", "sleep_efficiency_percent", "bedtime_minutes",
+    "wake_minutes", "resting_heart_rate", "readiness", "hrv",
+    "respiratory_rate", "stress", "body_charge", "pai", "workout_minutes",
+    "exercise_load", "strength_sets",
+]
+
+
+def _day_table(client: api.ZeppClient, start: str, end: str,
+               want: set[str]) -> tuple[dict[str, dict[str, Any]], list[str],
+                                        list[dict[str, Any]]]:
+    """The daily table for start..end from only the sources asked for.
+
+    Returns the table, notes naming any source that failed or came back
+    incomplete, and the workouts (newest first) when they were fetched. A
+    failed source leaves its fields absent; it never fails the whole call.
+    """
+    tz = _user_tz()
+    notes: list[str] = []
+    parts: dict[str, Any] = {}
+    found: list[dict[str, Any]] = []
+    if "band" in want:
+        collected = api.band_data_range(client, start, end)
+        if collected.status in ("error", "partial"):
+            notes.append(f"daily and sleep data: {collected.status}")
+        parts["days"] = [decode.summarise_day(r) for r in collected.items]
+        parts["nights"] = [n for n in (_night(r) for r in collected.items) if n]
+    for source, metric in (("readiness", "readiness"), ("stress", "stress"),
+                           ("pai", "pai"), ("body_charge", "body_charge"),
+                           ("respiratory_rate", "respiratory_rate")):
+        if source not in want:
+            continue
+        try:
+            data = _health_metric(client, metric, start, end, tz, False)
+        except Exception as exc:  # one source never sinks the rest
+            notes.append(f"{metric}: failed ({exc})")
+            continue
+        if data.get("status") in ("error", "partial"):
+            notes.append(f"{metric}: {data['status']}")
+        parts["respiratory" if source == "respiratory_rate" else source] = \
+            data.get("days", [])
+    if "workouts" in want:
+        found, collected = _workouts(client, start, end)
+        if collected.status in ("error", "partial"):
+            notes.append(f"workouts: {collected.status}")
+        parts["workouts"] = found
+    return insights.daily_table(start, end, **parts), notes, found
+
+
+def _yesterday() -> dt.date:
+    return context.today() - dt.timedelta(days=1)
+
+
+def _clock_minutes(text: str) -> int:
+    """'23:30' -> -30, '00:30' -> 30: minutes from the midnight the night
+    runs into. Times from noon on count as the evening before."""
+    try:
+        hours, minutes = (int(p) for p in text.strip().split(":"))
+    except ValueError:
+        raise _BadInput(f"Times are HH:MM, such as 23:30; got {text!r}.") from None
+    if not (0 <= hours < 24 and 0 <= minutes < 60):
+        raise _BadInput(f"Times are HH:MM, such as 23:30; got {text!r}.")
+    total = hours * 60 + minutes
+    return total - 1440 if hours >= 12 else total
+
+
+@server.tool(
+    annotations=_READ_ONLY,
+    description="Compare two periods side by side -- by default the last 7 "
+                "complete days against the 7 before -- for sleep (duration, "
+                "deep, REM, score, efficiency, bedtime), resting HR, "
+                "readiness, overnight HRV, stress, steps, PAI and workouts, "
+                "with the change in each and whether it moved the better "
+                "way. Use for 'am I improving?' and 'this week vs last week'."
+)
+def zepp_compare_periods(
+    period: Literal["week", "month", "custom"] = "week",
+    from_date: str | None = None,
+    to_date: str | None = None,
+    compare_from: str | None = None,
+    compare_to: str | None = None,
+) -> dict[str, Any]:
+    """Args: period "week" (7 days) or "month" (30 days) ending to_date
+    (default yesterday, so a half-recorded today does not drag averages
+    down), compared with the same number of days just before. "custom"
+    compares from_date..to_date with compare_from..compare_to."""
+    try:
+        if period == "custom":
+            if not (from_date and to_date and compare_from and compare_to):
+                raise _BadInput("period='custom' needs from_date, to_date, "
+                                "compare_from and compare_to.")
+            start, end = _range(from_date, to_date)
+            prev_start, prev_end = _range(compare_from, compare_to)
+        else:
+            span = 7 if period == "week" else 30
+            end_day = (dt.date.fromisoformat(to_date) if to_date else _yesterday())
+            start_day = end_day - dt.timedelta(days=span - 1)
+            start, end = _range(start_day.isoformat(), end_day.isoformat())
+            prev_end_day = start_day - dt.timedelta(days=1)
+            prev_start, prev_end = (
+                (prev_end_day - dt.timedelta(days=span - 1)).isoformat(),
+                prev_end_day.isoformat())
+        client = _get_client()
+        want = {"band", "readiness", "stress", "pai", "workouts"}
+        if prev_end < start and (dt.date.fromisoformat(start)
+                                 - dt.date.fromisoformat(prev_end)).days == 1:
+            table, notes, _ = _day_table(client, prev_start, end, want)
+        else:
+            table, notes, _ = _day_table(client, start, end, want)
+            older, more, _ = _day_table(client, prev_start, prev_end, want)
+            table.update(older)
+            notes += more
+    except _BadInput as exc:
+        return {"status": "error", "error": str(exc)}
+    except ValueError:
+        return {"status": "error", "error": f"to_date must be YYYY-MM-DD; got {to_date!r}."}
+    except Exception as exc:
+        return _fail(exc)
+
+    current = insights.snapshot(table, start, end)
+    previous = insights.snapshot(table, prev_start, prev_end)
+    result: dict[str, Any] = {
+        "status": "partial" if notes else "ok",
+        "current": {"from": start, "to": end, **current},
+        "previous": {"from": prev_start, "to": prev_end, **previous},
+        **insights.compare(current, previous),
+        "timezone": _tz_name(_user_tz()),
+        "method": "derived: averages over the days each value was recorded; "
+                  "sleep is dated by the morning it ended",
+    }
+    if notes:
+        result["coverage_notes"] = notes
+    if current["nights_recorded"] < current["days"] / 2 or \
+            previous["nights_recorded"] < previous["days"] / 2:
+        result["note"] = ("One period has sleep for fewer than half its nights, "
+                          "so its sleep averages rest on few nights.")
+    return result
+
+
+@server.tool(
+    annotations=_READ_ONLY,
+    description="Should I train hard today? Compares this morning's "
+                "overnight HRV, resting HR, breathing rate, sleep and "
+                "readiness with the person's own last 30 days, and recent "
+                "training load with the 4 weeks before. Answers go_hard, "
+                "normal_session or take_it_easy, with the reasons."
+)
+def zepp_recovery_check(date: str | None = None) -> dict[str, Any]:
+    """Args: date as YYYY-MM-DD, the morning to check (default today). When
+    that night has not synced yet, the latest earlier night within two days
+    is used, and the result names it."""
+    try:
+        day = date or context.today().isoformat()
+        start, end = _range((dt.date.fromisoformat(day) - dt.timedelta(days=35))
+                            .isoformat(), day)
+        table, notes, _ = _day_table(
+            _get_client(), start, end,
+            {"band", "readiness", "respiratory_rate", "workouts"})
+    except _BadInput as exc:
+        return {"status": "error", "error": str(exc)}
+    except ValueError:
+        return {"status": "error", "error": f"date must be YYYY-MM-DD; got {date!r}."}
+    except Exception as exc:
+        return _fail(exc)
+
+    target = dt.date.fromisoformat(end)
+    morning = None
+    for back in range(3):
+        candidate = (target - dt.timedelta(days=back)).isoformat()
+        row = table.get(candidate, {})
+        if "readiness" in row or "sleep_minutes" in row:
+            morning = candidate
+            break
+    if morning is None:
+        return {"status": "no_data", "date": end,
+                "note": "No sleep or readiness for this morning or the two "
+                        "before -- the watch may not have synced. That is not "
+                        "proof you did not sleep.",
+                **({"coverage_notes": notes} if notes else {})}
+
+    first = dt.date.fromisoformat(morning)
+    history = [r for d, r in table.items()
+               if (first - dt.timedelta(days=30)).isoformat() <= d < morning]
+    week_start = (target - dt.timedelta(days=6)).isoformat()
+    acute = sum(r.get("exercise_load", 0) for d, r in table.items()
+                if week_start <= d <= end)
+    before = [r.get("exercise_load", 0) for d, r in table.items()
+              if (target - dt.timedelta(days=34)).isoformat() <= d < week_start]
+    chronic = sum(before) / 4 if before and sum(before) else None
+    result = {"status": "partial" if notes else "ok", "date": end,
+              "night_used": morning,
+              **insights.recovery(table[morning], history, acute, chronic)}
+    if morning != end:
+        result["note"] = (f"No data yet for {end}; this uses the night ending "
+                          f"{morning}. Sync the watch for a current answer.")
+    if notes:
+        result["coverage_notes"] = notes
+    return result
+
+
+@server.tool(
+    annotations=_READ_ONLY,
+    description="Progress against a training plan for a week (default this "
+                "Monday to Sunday): daily steps, strength and cardio "
+                "sessions, cardio minutes, zone-2 minutes, PAI, sleep hours "
+                "and bedtime -- each with the goal, the actual, whether it "
+                "is met and what is left. Pass 0 to skip a target."
+)
+def zepp_plan_check(
+    from_date: str | None = None,
+    to_date: str | None = None,
+    daily_steps: int = 7000,
+    strength_sessions: int = 3,
+    cardio_sessions: int = 2,
+    cardio_minutes: int = 0,
+    zone2_minutes: int = 0,
+    pai: int = 100,
+    sleep_hours: float = 7.0,
+    bedtime: str = "00:00",
+) -> dict[str, Any]:
+    """Args: from_date/to_date as YYYY-MM-DD (default the current Monday to
+    Sunday); each target is a weekly goal except daily_steps (per day),
+    pai (the rolling 7-day value) and sleep_hours (per night). bedtime is
+    the latest time to be asleep by, HH:MM; "" skips it.
+
+    Cardio is any recorded workout that is not strength, yoga-type or one
+    the watch detected on its own. Days still to come count towards
+    days_left, not against the goal."""
+    try:
+        today = context.today()
+        if from_date or to_date:
+            start, end = _range(from_date, to_date)
+        else:
+            monday = today - dt.timedelta(days=today.weekday())
+            start, end = monday.isoformat(), (monday + dt.timedelta(days=6)).isoformat()
+        bedtime_goal = _clock_minutes(bedtime) if bedtime else None
+        fetch_end = min(end, today.isoformat())
+        if fetch_end < start:
+            raise _BadInput("That week has not started yet.")
+        table, notes, found = _day_table(
+            _get_client(), start, fetch_end,
+            {"band", "pai", "workouts"})
+    except _BadInput as exc:
+        return {"status": "error", "error": str(exc)}
+    except Exception as exc:
+        return _fail(exc)
+
+    day = dt.date.fromisoformat(fetch_end) + dt.timedelta(days=1)
+    while day.isoformat() <= end:  # days still to come, empty
+        table[day.isoformat()] = {"date": day.isoformat()}
+        day += dt.timedelta(days=1)
+    targets = {"daily_steps": daily_steps, "strength_sessions": strength_sessions,
+               "cardio_sessions": cardio_sessions, "cardio_minutes": cardio_minutes,
+               "zone2_minutes": zone2_minutes, "pai": pai, "sleep_hours": sleep_hours,
+               "bedtime_minutes": bedtime_goal}
+    zones = insights.zone_minutes(found)
+    progress = insights.plan_progress(table, start, end, today.isoformat(),
+                                      targets, found, zones)
+    result: dict[str, Any] = {
+        "status": "partial" if notes else "ok",
+        "range": {"from": start, "to": end}, "today": today.isoformat(),
+        **progress,
+        "workouts_counted": [
+            {"date": (w.get("start_local") or "")[:10], "sport": w.get("sport"),
+             "kind": insights.workout_kind(w),
+             "minutes": round(insights.workout_minutes(w))}
+            for w in sorted(found, key=lambda w: w.get("start_local") or "")],
+        "method": "derived from the watch's daily, sleep and workout records",
+    }
+    if zones:
+        result["zone_minutes"] = zones
+    if notes:
+        result["coverage_notes"] = notes
+    return result
+
+
+@server.tool(
+    annotations=_READ_ONLY,
+    description="How one daily measure moves with another: e.g. sleep_minutes "
+                "vs stress ('is my stress higher after short nights?'), or "
+                "workout_minutes vs sleep_score with lag_days=1 ('do I sleep "
+                "better after training?'). Returns the correlation, its "
+                "strength, the average of y on x's lowest and highest days, "
+                "and how many days it rests on."
+)
+def zepp_correlate(
+    x: DailyField,
+    y: DailyField,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    lag_days: int = 0,
+) -> dict[str, Any]:
+    """Args: x and y are daily measures (see DailyField); from_date/to_date
+    as YYYY-MM-DD, default the last 60 days; lag_days pairs x on a date
+    with y that many days later (0-7).
+
+    Sleep is dated by the morning it ended, so sleep vs that day's stress
+    is lag 0, and a day's training vs the following night is lag 1."""
+    if x == y and lag_days == 0:
+        return {"status": "error", "error": "x and y are the same measure."}
+    try:
+        lag = int(lag_days)
+        if not 0 <= lag <= 7:
+            raise _BadInput("lag_days must be between 0 and 7.")
+        start, end = _range(from_date, to_date, days=60)
+        table, notes, _ = _day_table(_get_client(), start, end,
+                                     {_FIELD_SOURCE[x], _FIELD_SOURCE[y]})
+    except _BadInput as exc:
+        return {"status": "error", "error": str(exc)}
+    except Exception as exc:
+        return _fail(exc)
+    # A workout field is zero, not missing, on a day with no workout.
+    for field in (x, y):
+        if _FIELD_SOURCE[field] == "workouts":
+            for row in table.values():
+                row.setdefault(field, 0)
+    result = {"range": {"from": start, "to": end},
+              "x_means": insights.DAILY_FIELDS[x][0],
+              "y_means": insights.DAILY_FIELDS[y][0],
+              **insights.correlate(table, x, y, lag)}
+    if notes:
+        result["coverage_notes"] = notes
+    return result
+
+
+@server.tool(
+    annotations=_READ_ONLY,
+    description="How regular sleep is: average, earliest and latest sleep "
+                "onset and wake time with their variation, nights meeting a "
+                "sleep target, sleep debt, nights asleep before midnight or "
+                "a bedtime goal, and weekday vs weekend timing (social "
+                "jetlag)."
+)
+def zepp_sleep_regularity(
+    from_date: str | None = None,
+    to_date: str | None = None,
+    target_hours: float = 7.0,
+    bedtime_goal: str | None = None,
+) -> dict[str, Any]:
+    """Args: from_date/to_date as YYYY-MM-DD, default the last 30 days;
+    target_hours of sleep a night for the debt; bedtime_goal as HH:MM to
+    count the nights asleep by then."""
+    try:
+        start, end = _range(from_date, to_date, days=30)
+        goal = _clock_minutes(bedtime_goal) if bedtime_goal else None
+        table, notes, _ = _day_table(_get_client(), start, end, {"band"})
+    except _BadInput as exc:
+        return {"status": "error", "error": str(exc)}
+    except Exception as exc:
+        return _fail(exc)
+    result = {"range": {"from": start, "to": end},
+              **insights.regularity(table, float(target_hours) * 60, goal)}
+    if result.get("status") == "too_few_nights":
+        result["note"] = ("Fewer than 3 recorded nights in this range. Missing "
+                          "nights are missing data, not nights without sleep.")
+    if notes:
+        result["coverage_notes"] = notes
+    return result
+
+
+@server.tool(
+    annotations=_READ_ONLY,
+    description="Strength training by muscle group: sets per muscle "
+                "(primary and assisting) and per region (push, pull, legs, "
+                "core), sets per exercise, muscles with no named sets, and how "
+                "many sets have no named exercise. Names come from the codes "
+                "known so far; see exercise_codes in zepp_describe_schema."
+)
+def zepp_muscle_groups(
+    from_date: str | None = None,
+    to_date: str | None = None,
+) -> dict[str, Any]:
+    """Args: from_date/to_date as YYYY-MM-DD, default the last 28 days."""
+    try:
+        start, end = _range(from_date, to_date, days=28)
+        found, collected = _workouts(_get_client(), start, end, "strength")
+    except _BadInput as exc:
+        return {"status": "error", "error": str(exc)}
+    except Exception as exc:
+        return _fail(exc)
+    if collected.status == "error":
+        return _collected_status(collected)
+    breakdown = exercises.muscle_breakdown(found)
+    weeks = ((dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days + 1) / 7
+    for counts in breakdown["by_muscle"].values():
+        counts["primary_sets_per_week"] = round(counts["primary_sets"] / weeks, 1)
+    result = {**_collected_status(collected), "range": {"from": start, "to": end},
+              **breakdown,
+              "reference": "Training guides commonly suggest about 10-20 hard "
+                           "sets per muscle a week for growth; a general "
+                           "guide, not a prescription."}
+    if not found and collected.status == "ok":
+        result["status"] = "no_data"
+        result["note"] = "No strength workouts in this range."
+    return result
+
+
+# --------------------------------------------------------------------------
+# Prompts: ready-made requests a client can offer from a menu
+# --------------------------------------------------------------------------
+
+@server.prompt(title="Weekly review",
+               description="Review the last week against the one before.")
+def weekly_review() -> str:
+    return (
+        "Review my last week using the Zepp tools. Call zepp_compare_periods "
+        "(period week) and zepp_sleep_regularity for the last 7 days, and "
+        "zepp_plan_check for last week. Then tell me, briefly: what got "
+        "better, what got worse, how regular my sleep was, which plan "
+        "targets I hit, and the one or two things to focus on this week. "
+        "Treat empty results as missing data, not as zero."
+    )
+
+
+@server.prompt(title="Morning check-in",
+               description="Recovery check and what kind of training suits today.")
+def morning_check_in() -> str:
+    return (
+        "Do my morning check-in with the Zepp tools. Call zepp_recovery_check "
+        "for today and zepp_sleep for last night. Tell me how I slept, "
+        "whether my recovery signals are normal, and what kind of session "
+        "suits today, in a few lines. If last night has not synced, say so."
+    )
+
+
+@server.prompt(title="Plan progress",
+               description="How this week is going against the training plan.")
+def plan_progress() -> str:
+    return (
+        "Check this week's progress against my training plan with "
+        "zepp_plan_check. List each target as met or not, what is left, and "
+        "how to fit the rest into the days remaining."
+    )
+
+
+@server.prompt(title="Monthly health report",
+               description="A one-month overview with trends and muscle balance.")
+def monthly_report() -> str:
+    return (
+        "Write my monthly health report. Use zepp_period_summary for the "
+        "last 30 days, zepp_compare_periods with period month, "
+        "zepp_sleep_regularity, and zepp_muscle_groups. Cover sleep, "
+        "recovery, stress, activity and training balance, with the trends "
+        "and three concrete suggestions. Say which numbers are derived."
+    )
 
 
 def main() -> None:

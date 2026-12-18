@@ -14,7 +14,7 @@ import datetime as dt
 import json
 from typing import Any
 
-from . import decode, events, sports
+from . import decode, events, exercises, sports
 from .codes import (
     TRAINING_EFFECT_SCALE,
     clean,
@@ -509,6 +509,9 @@ def _sets(row: dict[str, Any]) -> dict[str, Any] | None:
         code = _numeric(entry.get("actionType"))
         if code is not None:
             item["exercise_code"] = int(code)
+            name = exercises.label(int(code))
+            if name:
+                item["exercise"] = name
         sets.append(item)
     if not sets:
         return None
@@ -517,14 +520,14 @@ def _sets(row: dict[str, Any]) -> dict[str, Any] | None:
         "total_reps": sum(s["reps"] for s in sets),
         "sets": sets,
     }
-    exercises: dict[int, dict[str, int]] = {}
+    by_code: dict[int, dict[str, int]] = {}
     for item in sets:
         if "exercise_code" in item:
-            bucket = exercises.setdefault(item["exercise_code"], {"sets": 0, "reps": 0})
+            bucket = by_code.setdefault(item["exercise_code"], {"sets": 0, "reps": 0})
             bucket["sets"] += 1
             bucket["reps"] += item["reps"]
-    if exercises:
-        out["by_exercise_code"] = {str(k): v for k, v in exercises.items()}
+    if by_code:
+        out["by_exercise_code"] = {str(k): v for k, v in by_code.items()}
     rest = _ms_seconds(row.get("restTimeBetweenGroupsWithMillis"))
     if rest:
         out["rest_between_sets_seconds"] = rest

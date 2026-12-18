@@ -20,6 +20,7 @@ import statistics
 from collections.abc import Callable
 from typing import Any
 
+from . import insights
 from .codes import format_pace
 from .sports import DISTANCE_FAMILIES
 
@@ -115,6 +116,9 @@ def totals(workouts: list[dict[str, Any]]) -> dict[str, Any]:
     )
     if climb:
         out["elevation_gain_metres"] = round(climb)
+    zones = insights.zone_minutes(workouts)
+    if zones:
+        out["heart_rate_zone_minutes"] = {z["zone"]: z["minutes"] for z in zones["zones"]}
 
     paced = [
         w

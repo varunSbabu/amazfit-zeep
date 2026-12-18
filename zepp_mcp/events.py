@@ -105,7 +105,10 @@ def zone(name: object, fallback: dt.tzinfo = dt.UTC) -> dt.tzinfo:
     if not isinstance(name, str) or not name.strip():
         return fallback
     candidate = name.rsplit(",", 1)[-1].strip()
-    for key in (candidate, _LEGACY_ZONES.get(candidate)):
+    # The current name first. Where the tz database still carries the legacy
+    # alias (Windows tzdata has Asia/Calcutta), trying the alias first would
+    # hand back the old name instead of the current one.
+    for key in (_LEGACY_ZONES.get(candidate), candidate):
         if not key:
             continue
         try:

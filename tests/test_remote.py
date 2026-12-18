@@ -421,7 +421,7 @@ def test_unsafe_settings_refuse_to_start(change):
 
 def test_every_real_tool_is_marked_read_only():
     listed = tools.server._tool_manager.list_tools()
-    assert len(listed) == 14
+    assert len(listed) == 20
     assert all(t.annotations and t.annotations.read_only_hint for t in listed)
 
 

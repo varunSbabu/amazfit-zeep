@@ -348,3 +348,109 @@ def test_average_steps_ignore_days_without_a_count(monkeypatch):
     counted = [d["steps"] for d in out["days"] if d["steps"] is not None]
     assert out["totals"]["days_with_steps"] == len(counted) == 7
     assert out["totals"]["avg_daily_steps"] == int(sum(counted) / len(counted))
+
+
+def test_workouts_outside_the_requested_dates_are_left_out():
+    # Zepp's history route ignores from_date/to_date. The fixture spans more
+    # than these two days; only workouts that started inside them count.
+    every = server.zepp_list_workouts(limit=100, **RANGE)["workouts"]
+    days = sorted({w["start_local"][:10] for w in every})
+    first, last = days[1], days[2]
+    out = server.zepp_list_workouts(from_date=first, to_date=last, limit=100)
+    assert out["total"] == sum(first <= w["start_local"][:10] <= last for w in every)
+    assert 0 < out["total"] < len(every)
+    stats = server.zepp_workout_stats(from_date=first, to_date=last)
+    assert stats["overall"]["workouts"] == out["total"]
+
+
+# -- coaching tools ------------------------------------------------------------
+
+
+def test_compare_periods_over_the_corpus():
+    out = server.zepp_compare_periods(
+        period="custom", from_date="2026-08-09", to_date="2026-08-15",
+        compare_from="2026-08-02", compare_to="2026-08-08")
+    assert out["status"] in ("ok", "partial"), out
+    assert out["current"]["from"] == "2026-08-09"
+    assert out["previous"]["to"] == "2026-08-08"
+    assert out["changes"], "expected at least one metric present in both weeks"
+    assert all(c["verdict"] in ("better", "worse", "about_the_same", "no_judgement")
+               for c in out["changes"].values())
+
+
+def test_compare_periods_week_ends_yesterday_by_default(monkeypatch):
+    import datetime as dt
+    from zepp_mcp import context
+    monkeypatch.setattr(context, "today", lambda: dt.date(2026, 8, 16))
+    out = server.zepp_compare_periods()
+    assert out["current"]["to"] == "2026-08-15" and out["current"]["from"] == "2026-08-09"
+    assert out["previous"]["from"] == "2026-08-02"
+
+
+def test_custom_compare_needs_both_ranges():
+    out = server.zepp_compare_periods(period="custom", from_date="2026-08-09")
+    assert out["status"] == "error" and "compare_from" in out["error"]
+
+
+def test_recovery_check_answers_with_a_verdict():
+    out = server.zepp_recovery_check(date="2026-08-15")
+    assert out["status"] in ("ok", "partial", "no_data"), out
+    if out["status"] != "no_data":
+        assert out["verdict"] in ("go_hard", "normal_session", "take_it_easy")
+        assert out["night_used"] <= "2026-08-15"
+
+
+def test_plan_check_reports_each_target():
+    out = server.zepp_plan_check(from_date="2026-08-10", to_date="2026-08-16",
+                                 cardio_minutes=90, zone2_minutes=30)
+    assert out["status"] in ("ok", "partial"), out
+    names = {t["target"] for t in out["targets"]}
+    assert {"daily_steps", "strength_sessions", "cardio_sessions", "pai",
+            "sleep_hours", "bedtime", "cardio_minutes"} <= names
+    assert out["of"] == len(out["targets"])
+
+
+def test_plan_check_skips_zeroed_targets_and_checks_times():
+    out = server.zepp_plan_check(from_date="2026-08-10", to_date="2026-08-16",
+                                 daily_steps=0, pai=0, bedtime="")
+    names = {t["target"] for t in out["targets"]}
+    assert not names & {"daily_steps", "pai", "bedtime"}
+    bad = server.zepp_plan_check(bedtime="25:00")
+    assert bad["status"] == "error"
+
+
+def test_correlate_over_the_corpus():
+    out = server.zepp_correlate("sleep_minutes", "readiness", **RANGE)
+    assert out["x"] == "sleep_minutes" and out["status"] in (
+        "ok", "too_few_days", "no_variation")
+    assert server.zepp_correlate("steps", "steps")["status"] == "error"
+    assert server.zepp_correlate("steps", "stress", lag_days=9)["status"] == "error"
+
+
+def test_sleep_regularity_over_the_corpus():
+    out = server.zepp_sleep_regularity(bedtime_goal="23:30", **RANGE)
+    assert out["status"] in ("ok", "too_few_nights")
+    if out["status"] == "ok":
+        assert out["bedtime_goal"] == "23:30"
+
+
+def test_muscle_groups_over_the_corpus():
+    out = server.zepp_muscle_groups(from_date="2026-07-01", to_date="2026-08-31")
+    assert out["status"] in ("ok", "no_data", "partial"), out
+    if out["status"] == "ok":
+        assert out["total_sets"] >= out["labelled_sets"]
+
+
+def test_workout_stats_carry_zone_minutes():
+    out = server.zepp_workout_stats(**RANGE)
+    zoned = [w for w in server.zepp_list_workouts(**RANGE)["workouts"]
+             if w.get("heart_rate_zones")]
+    if zoned:
+        assert "heart_rate_zone_minutes" in out["overall"]
+
+
+def test_prompts_are_offered():
+    names = {p.name for p in server.server._prompt_manager.list_prompts()}
+    assert {"weekly_review", "morning_check_in", "plan_progress",
+            "monthly_report"} <= names
+    assert "zepp_recovery_check" in server.morning_check_in()
